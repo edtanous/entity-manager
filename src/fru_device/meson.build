@@ -24,6 +24,8 @@ executable(
         sdbusplus,
         threads,
         valijson,
+        zlib_dep,
+        libxml2_dep,
     ],
     install: true,
     install_dir: installdir,

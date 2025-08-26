@@ -3,12 +3,18 @@
 
 #include "fru_utils.hpp"
 
+#include <libxml/parser.h>
+#include <libxml/xpath.h>
+#include <unistd.h>
+#include <zlib.h>
+
 #include <phosphor-logging/lg2.hpp>
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <numeric>
@@ -31,6 +37,81 @@ std::tm intelEpoch()
     val.tm_year = 1996 - 1900;
     val.tm_mday = 1;
     return val;
+}
+
+// Global override for vendor-specific MAC extracted during header discovery
+static std::optional<std::string> gGigabyteMacOverride;
+
+std::optional<std::string> getGigabyteMacOverride()
+{
+    if (!gGigabyteMacOverride.has_value())
+    {
+        return std::nullopt;
+    }
+    std::optional<std::string> ret = std::move(gGigabyteMacOverride);
+    gGigabyteMacOverride.reset();
+    return ret;
+}
+
+static std::string readGzipFile(const char* path)
+{
+    gzFile f = gzopen(path, "rb");
+    if (!f)
+    {
+        return {};
+    }
+    std::string out;
+    std::vector<char> buf(8192);
+    int n = 0;
+    while ((n = gzread(f, buf.data(), (unsigned)buf.size())) > 0)
+    {
+        out.append(buf.data(), n);
+    }
+    gzclose(f);
+    return out;
+}
+
+static std::string xpathText(xmlDocPtr doc, const char* xp)
+{
+    xmlXPathContextPtr ctx = xmlXPathNewContext(doc);
+    if (!ctx)
+    {
+        return {};
+    }
+    xmlXPathObjectPtr obj = xmlXPathEvalExpression((const xmlChar*)xp, ctx);
+    std::string val;
+    if (obj && obj->nodesetval && obj->nodesetval->nodeNr > 0)
+    {
+        xmlNodePtr n = obj->nodesetval->nodeTab[0];
+        if (n && n->children && n->children->content)
+        {
+            val = (const char*)n->children->content;
+        }
+    }
+    if (obj)
+    {
+        xmlXPathFreeObject(obj);
+    }
+    xmlXPathFreeContext(ctx);
+    return val;
+}
+
+static std::string getNodeFromGzXml(const char* gzPath, const char* nodeName)
+{
+    std::string xml = readGzipFile(gzPath);
+    if (xml.empty())
+    {
+        return {};
+    }
+    xmlDocPtr doc = xmlReadMemory(xml.data(), (int)xml.size(), "mem.xml",
+                                  nullptr, XML_PARSE_RECOVER);
+    if (!doc)
+    {
+        return {};
+    }
+    std::string mac = xpathText(doc, nodeName);
+    xmlFreeDoc(doc);
+    return mac;
 }
 
 char sixBitToChar(uint8_t val)
@@ -716,10 +797,52 @@ bool validateHeader(const std::array<uint8_t, I2C_SMBUS_BLOCK_MAX>& blockData)
     return true;
 }
 
-bool findFRUHeader(FRUReader& reader, const std::string& errorHelp,
-                   std::array<uint8_t, I2C_SMBUS_BLOCK_MAX>& blockData,
-                   off_t& baseOffset)
+static std::string parseGbHeader(FRUReader& reader)
 {
+    // Extract vendor MAC: read EEPROM tail (skip 512) to temp gz and parse
+    std::string tmpGz =
+        std::string("/run/boardinfo_") + std::to_string(getpid()) + ".gz";
+    std::ofstream out(tmpGz, std::ios::binary);
+    if (out.good())
+    {
+        std::array<uint8_t, 4096> buf{};
+        off_t off = 512; // skip 512 bytes
+        for (;;)
+        {
+            int rc = reader.read(off, buf.size(), buf.data());
+            if (rc <= 0)
+            {
+                break;
+            }
+            out.write(reinterpret_cast<const char*>(buf.data()), rc);
+            off += rc;
+            if (static_cast<size_t>(rc) < buf.size())
+            {
+                break;
+            }
+            if (off > (512 + 1024 * 1024))
+            {
+                break;
+            }
+        }
+        out.close();
+
+        const char* macNode = "//Interface1/MacAddr0";
+        std::string mac = getNodeFromGzXml(tmpGz.c_str(), macNode);
+        if (!mac.empty())
+        {
+            return mac;
+        }
+        std::error_code ec;
+        std::filesystem::remove(tmpGz, ec);
+    }
+    return "";
+}
+
+FruSections findFRUHeader(FRUReader& reader, const std::string& errorHelp,
+                   const off_t startingOffset)
+{
+    std::array<uint8_t, I2C_SMBUS_BLOCK_MAX> blockData;
     if (reader.read(baseOffset, 0x8, blockData.data()) < 0)
     {
         std::cerr << "failed to read " << errorHelp << " base offset "
@@ -747,8 +870,8 @@ bool findFRUHeader(FRUReader& reader, const std::string& errorHelp,
         std::equal(tyanHeader.begin(), tyanHeader.end(), blockData.begin()))
     {
         // look for the FRU header at offset 0x6000
-        baseOffset = 0x6000;
-        return findFRUHeader(reader, errorHelp, blockData, baseOffset);
+        off_t tyanOffset = 0x6000;
+        return findFRUHeader(reader, errorHelp, tyanOffset);
     }
 
     // check if blockData starts with gigabyteHeader
@@ -759,8 +882,12 @@ bool findFRUHeader(FRUReader& reader, const std::string& errorHelp,
                    blockData.begin()))
     {
         // look for the FRU header at offset 0x4000
-        baseOffset = 0x4000;
-        return findFRUHeader(reader, errorHelp, blockData, baseOffset);
+        off_t gbOffset = 0x4000;
+        FruSections sections = findFRUHeader(reader, errorHelp, gbOffset);
+
+        // GB xml header is at 512 bytes
+        sections.GigabyteXmlOffset = 512;
+        return sections;
     }
 
     lg2::debug("Illegal header {HEADER} base offset {OFFSET}", "HEADER",
@@ -773,9 +900,10 @@ std::pair<std::vector<uint8_t>, bool> readFRUContents(
     FRUReader& reader, const std::string& errorHelp)
 {
     std::array<uint8_t, I2C_SMBUS_BLOCK_MAX> blockData{};
-    off_t baseOffset = 0x0;
-
-    if (!findFRUHeader(reader, errorHelp, blockData, baseOffset))
+    const off_t baseOffset = 0x0;
+    std::string extras;
+    FruSections sections = findFRUHeader(reader, errorHelp, baseOffset);
+    if (!sections.IpmiFruOffset)
     {
         return {{}, false};
     }
@@ -893,6 +1021,11 @@ std::pair<std::vector<uint8_t>, bool> readFRUContents(
 
         readOffset += requestLength;
         fruLength -= std::min(requestLength, fruLength);
+    }
+
+    if (sections.GigabyteXmlOffset)
+    {
+        device.insert(device.end(), sections.gigabyteXmlBlock.begin(), sections.gigabyteXmlBlock.end());
     }
 
     return {device, true};

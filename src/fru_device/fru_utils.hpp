@@ -126,6 +126,14 @@ unsigned int updateFRUAreaLenAndChecksum(
 
 ssize_t getFieldLength(uint8_t fruFieldTypeLenValue);
 
+struct FruSections{
+    off_t IpmiFruOffset = 0;
+    std::array<uint8_t, I2C_SMBUS_BLOCK_MAX> ipmiFruBlock;
+
+    off_t GigabyteXmlOffset = 0;
+    std::array<uint8_t, I2C_SMBUS_BLOCK_MAX> gigabyteXmlBlock;
+};
+
 /// \brief Find a FRU header.
 /// \param reader the FRUReader to read via
 /// \param errorHelp and a helper string for failures
@@ -134,9 +142,7 @@ ssize_t getFieldLength(uint8_t fruFieldTypeLenValue);
 ///        set to 0 to perform search;
 ///        returns the offset at which a header was found
 /// \return whether a header was found
-bool findFRUHeader(FRUReader& reader, const std::string& errorHelp,
-                   std::array<uint8_t, I2C_SMBUS_BLOCK_MAX>& blockData,
-                   off_t& baseOffset);
+FruSections findFRUHeader(FRUReader& reader, const std::string& errorHelp);
 
 /// \brief Read and validate FRU contents.
 /// \param reader the FRUReader to read via
@@ -213,3 +219,7 @@ std::optional<std::string> getProductName(
 bool getFruData(std::vector<uint8_t>& fruData, uint32_t bus, uint32_t address);
 
 bool isFieldEditable(std::string_view fieldName);
+
+bool getFruData(std::vector<uint8_t>& fruData, uint32_t bus, uint32_t address);
+
+std::optional<std::string> getGigabyteMacOverride();

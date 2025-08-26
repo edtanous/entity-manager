@@ -855,6 +855,12 @@ void addFruObjectToDbus(
         objServer.add_interface(productName, "xyz.openbmc_project.FruDevice");
     dbusInterfaceMap[std::pair<size_t, size_t>(bus, address)] = iface;
 
+    // Apply vendor MAC override (if present) before registering properties
+    if (auto mac = getGigabyteMacOverride())
+    {
+        formattedFRU["BOARD_INFO_AM2"] = "MAC: " + *mac;
+    }
+
     for (auto& property : formattedFRU)
     {
         std::regex_replace(property.second.begin(), property.second.begin(),
@@ -973,7 +979,6 @@ bool writeFRU(uint8_t bus, uint8_t address, const std::vector<uint8_t>& fru)
             return false;
         }
 
-        std::array<uint8_t, I2C_SMBUS_BLOCK_MAX> blockData{};
         std::string errorMessage = "eeprom at " + std::to_string(bus) +
                                    " address " + std::to_string(address);
         auto readFunc = [eeprom](off_t offset, size_t length, uint8_t* outbuf) {
@@ -981,10 +986,7 @@ bool writeFRU(uint8_t bus, uint8_t address, const std::vector<uint8_t>& fru)
         };
         FRUReader reader(std::move(readFunc));
 
-        if (!findFRUHeader(reader, errorMessage, blockData, offset))
-        {
-            offset = 0;
-        }
+        FruSections sections = findFRUHeader(reader, errorMessage);
 
         if (lseek(eeprom, offset, SEEK_SET) < 0)
         {

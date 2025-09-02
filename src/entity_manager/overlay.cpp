@@ -149,13 +149,31 @@ static bool deviceIsCreated(const std::string& busPath, uint64_t bus,
     return std::filesystem::exists(dirPath, ec);
 }
 
+static int setIdleType(const std::string& busPath, uint64_t bus,
+                       uint64_t address, int idleType)
+{
+    std::filesystem::path idleNode = busPath;
+    idleNode /= deviceDirName(bus, address);
+    idleNode /= "idle_state";
+    std::ofstream idleFile(idleNode);
+    if (!idleFile.good())
+    {
+        std::cerr << "Error writing " << idleNode << "\n";
+        return -1;
+    }
+
+    idleFile << idleType;
+    idleFile.close();
+    return 0;
+}
+
 static int buildDevice(
     const std::string& name, const std::string& busPath,
     const std::string& parameters, uint64_t bus, uint64_t address,
     const std::string& constructor, const std::string& destructor,
     const devices::createsHWMon hasHWMonDir,
     std::vector<std::string> channelNames, boost::asio::io_context& io,
-    const size_t retries = 5)
+    std::optional<int> idleType, const size_t retries = 5)
 {
     if (retries == 0U)
     {
@@ -179,7 +197,7 @@ static int buildDevice(
             createTimer->async_wait(
                 [createTimer, name, busPath, parameters, bus, address,
                  constructor, destructor, hasHWMonDir,
-                 channelNames(std::move(channelNames)), retries,
+                 channelNames(std::move(channelNames)), retries, idleType,
                  &io](const boost::system::error_code& ec) mutable {
                     if (ec)
                     {
@@ -188,10 +206,17 @@ static int buildDevice(
                     }
                     return buildDevice(name, busPath, parameters, bus, address,
                                        constructor, destructor, hasHWMonDir,
-                                       std::move(channelNames), io,
+                                       std::move(channelNames), io, idleType,
                                        retries - 1);
                 });
             return -1;
+        }
+
+        // if we just created a mux and the idle type parameter is set,
+        // write to the syfs node that controls it.
+        if (idleType)
+        {
+            setIdleType(busPath, bus, address, *idleType);
         }
     }
 
@@ -218,6 +243,7 @@ void exportDevice(const std::string& type,
     std::optional<uint64_t> bus;
     std::optional<uint64_t> address;
     std::vector<std::string> channels;
+    std::optional<int> idleType = {};
 
     for (auto keyPair = configuration.begin(); keyPair != configuration.end();
          keyPair++)
@@ -248,6 +274,13 @@ void exportDevice(const std::string& type,
         {
             channels = keyPair.value().get<std::vector<std::string>>();
         }
+        else if (keyPair.key() == "IdleType" && type.ends_with("Mux"))
+        {
+            if (keyPair.value() == "Disconnect")
+            {
+                idleType = -2;
+            }
+        }
         boost::replace_all(parameters, templateChar + keyPair.key(),
                            subsituteString);
         boost::replace_all(busPath, templateChar + keyPair.key(),
@@ -261,7 +294,7 @@ void exportDevice(const std::string& type,
     }
 
     buildDevice(name, busPath, parameters, *bus, *address, constructor,
-                destructor, hasHWMonDir, std::move(channels), io);
+                destructor, hasHWMonDir, std::move(channels), io, idleType);
 }
 
 bool loadOverlays(const nlohmann::json& systemConfiguration,

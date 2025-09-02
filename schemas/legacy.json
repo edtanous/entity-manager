@@ -386,7 +386,14 @@
                         "PCA9543Mux",
                         "PCA9544Mux",
                         "PCA9545Mux",
-                        "PCA9546Mux"
+                        "PCA9546Mux",
+                        "PCA9548Mux"
+                    ]
+                },
+                "IdleType" {
+                    "type": "string",
+                    "enum": [
+                        "Disconnect"
                     ]
                 }
             },

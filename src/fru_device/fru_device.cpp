@@ -63,6 +63,9 @@ constexpr const char* fruDevice16BitDetectMode = FRU_DEVICE_16BITDETECTMODE;
 // NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables)
 static boost::container::flat_map<size_t, std::optional<std::set<size_t>>>
     busBlocklist;
+
+static std::set<size_t> addressBlocklist;
+
 struct FindDevicesWithCallback;
 
 static boost::container::flat_map<
@@ -457,6 +460,13 @@ int getBusFRUs(int file, int first, int last, int bus,
         std::set<size_t>& foundItems = fruAddresses[bus];
         foundItems.clear();
 
+        skipList.insert_range(addressBlocklist);
+
+        for (const auto& address : skipList)
+        {
+            std::cout << "skipping " << address << std::endl;
+        }
+
         auto busFind = busBlocklist.find(bus);
         if (busFind != busBlocklist.end())
         {
@@ -682,6 +692,33 @@ void loadBlocklist(const char* path)
         {
             // Type mis-match is a critical error.
             std::cerr << "Invalid bus type: " << e.what() << "\n";
+            std::exit(EXIT_FAILURE);
+        }
+    }
+
+    // parse the blocklist of addresses
+    if (data.count("addresses") == 1)
+    {
+        auto addresses = data.at("addresses");
+        if (addresses.type() != nlohmann::json::value_t::array)
+        {
+            std::cerr << "Invalid contents for blocklist addresses field\n";
+            std::exit(EXIT_FAILURE);
+        }
+        try
+        {
+            for (const auto& address :
+                 addresses.get<std::set<std::string_view>>())
+            {
+                size_t addressInt = 0;
+                std::from_chars(address.begin() + 2, address.end(), addressInt,
+                                16);
+                addressBlocklist.insert(addressInt);
+            }
+        }
+        catch (const nlohmann::detail::type_error& e)
+        {
+            std::cerr << "Invalid address type: " << e.what() << "\n";
             std::exit(EXIT_FAILURE);
         }
     }
